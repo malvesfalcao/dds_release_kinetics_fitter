@@ -1,0 +1,179 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.optimize import curve_fit
+import warnings
+
+warnings.filterwarnings("ignore")
+
+def get_user_release_data():
+    print("--- In Vitro Release Data Input ---")
+    
+    while True:
+        try:
+            num_points = int(input("Enter the total number of sampling timepoints: "))
+            if num_points < 4:
+                print("Please enter at least 4 timepoints to perform meaningful curve fitting.")
+                continue
+            break
+        except ValueError:
+            print("Invalid input. Please enter a whole number.")
+
+    times = []
+    releases = []
+
+    print("\nEnter the data for each timepoint (Cumulative % Release must be between 0 and 100):")
+    for i in range(num_points):
+        while True:
+            try:
+                t = float(input(f"  Timepoint {i+1} - Time (e.g., hours or mins): "))
+                q = float(input(f"  Timepoint {i+1} - Cumulative Release (%): "))
+                times.append(t)
+                releases.append(q)
+                break
+            except ValueError:
+                print("  Invalid input. Please enter numeric values.")
+                
+    df = pd.DataFrame({
+        'Time': times,
+        'Cumulative_Release': releases
+    })
+    
+    df = df.sort_values(by='Time').reset_index(drop=True)
+    return df
+
+def zero_order(t, k0):
+    return k0 * t
+
+def first_order(t, k1):
+    return 100 * (1 - np.exp(-k1 * t))
+
+def higuchi(t, kh):
+    return kh * np.sqrt(t)
+
+def korsmeyer_peppas(t, kkp, n):
+    return kkp * (t ** n)
+
+def calculate_r_squared(y_true, y_pred):
+
+    ss_res = np.sum((y_true - y_pred) ** 2)
+    ss_tot = np.sum((y_true - np.mean(y_true)) ** 2)
+    if ss_tot == 0:
+        return 0.0
+    return 1 - (ss_res / ss_tot)
+
+def evaluate_kinetics(df):
+
+    t = df['Time'].values
+    q = df['Cumulative_Release'].values
+
+    valid_kp_idx = t > 0
+    t_kp = t[valid_kp_idx]
+    q_kp = q[valid_kp_idx]
+
+    results = []
+
+
+    try:
+        popt_zo, _ = curve_fit(zero_order, t, q)
+        q_pred_zo = zero_order(t, *popt_zo)
+        r2_zo = calculate_r_squared(q, q_pred_zo)
+        results.append({'Model': 'Zero-Order', 'K': popt_zo[0], 'n': None, 'R2': r2_zo, 'Pred': q_pred_zo})
+    except:
+        results.append({'Model': 'Zero-Order', 'K': None, 'n': None, 'R2': 0, 'Pred': np.zeros_like(q)})
+
+    try:
+        popt_fo, _ = curve_fit(first_order, t, q, p0=[0.1])
+        q_pred_fo = first_order(t, *popt_fo)
+        r2_fo = calculate_r_squared(q, q_pred_fo)
+        results.append({'Model': 'First-Order', 'K': popt_fo[0], 'n': None, 'R2': r2_fo, 'Pred': q_pred_fo})
+    except:
+        results.append({'Model': 'First-Order', 'K': None, 'n': None, 'R2': 0, 'Pred': np.zeros_like(q)})
+
+    try:
+        popt_h, _ = curve_fit(higuchi, t, q)
+        q_pred_h = higuchi(t, *popt_h)
+        r2_h = calculate_r_squared(q, q_pred_h)
+        results.append({'Model': 'Higuchi', 'K': popt_h[0], 'n': None, 'R2': r2_h, 'Pred': q_pred_h})
+    except:
+        results.append({'Model': 'Higuchi', 'K': None, 'n': None, 'R2': 0, 'Pred': np.zeros_like(q)})
+
+    try:
+        # Bounds to ensure sensible fits for drug delivery
+        popt_kp, _ = curve_fit(korsmeyer_peppas, t_kp, q_kp, p0=[10, 0.5], bounds=([0, 0], [100, 2.0]))
+        q_pred_kp_full = korsmeyer_peppas(t, *popt_kp) # extrapolate back to t=0 for visual parity
+        q_pred_kp_full[t == 0] = 0
+        r2_kp = calculate_r_squared(q_kp, korsmeyer_peppas(t_kp, *popt_kp))
+        results.append({'Model': 'Korsmeyer-Peppas', 'K': popt_kp[0], 'n': popt_kp[1], 'R2': r2_kp, 'Pred': q_pred_kp_full})
+    except:
+         results.append({'Model': 'Korsmeyer-Peppas', 'K': None, 'n': None, 'R2': 0, 'Pred': np.zeros_like(q)})
+
+    res_df = pd.DataFrame(results)
+    res_df = res_df.sort_values(by='R2', ascending=False).reset_index(drop=True)
+    best_model = res_df.iloc[0]
+
+    fig, axs = plt.subplots(2, 2, figsize=(12, 10))
+    fig.suptitle(f'In Vitro Release Kinetics Fitting\nBest Fit: {best_model["Model"]} (R² = {best_model["R2"]:.4f})', fontsize=16)
+
+    t_smooth = np.linspace(0, max(t), 100)
+
+    for ax, res in zip(axs.ravel(), results):
+        ax.scatter(t, q, color='black', label='Experimental Data', zorder=5)
+        
+        if res['Model'] == 'Zero-Order' and res['K'] is not None:
+            y_smooth = zero_order(t_smooth, res['K'])
+        elif res['Model'] == 'First-Order' and res['K'] is not None:
+            y_smooth = first_order(t_smooth, res['K'])
+        elif res['Model'] == 'Higuchi' and res['K'] is not None:
+            y_smooth = higuchi(t_smooth, res['K'])
+        elif res['Model'] == 'Korsmeyer-Peppas' and res['K'] is not None:
+            y_smooth = korsmeyer_peppas(t_smooth, res['K'], res['n'])
+        else:
+            y_smooth = np.zeros_like(t_smooth)
+
+        line_color = 'red' if res['Model'] == best_model['Model'] else 'blue'
+        
+        ax.plot(t_smooth, y_smooth, color=line_color, linestyle='--', label=f'Fit (R²={res["R2"]:.4f})')
+        ax.set_title(res['Model'])
+        ax.set_xlabel('Time')
+        ax.set_ylabel('Cumulative Release (%)')
+        ax.set_ylim(-5, 110)
+        ax.grid(True, alpha=0.3)
+        ax.legend(loc='lower right')
+
+    plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+    plt.show()
+
+    return res_df
+
+def interpret_mechanism(n_value):
+    if n_value is None:
+        return "Mechanism undetermined (fit failed)."
+    elif n_value <= 0.45:
+        return "Fickian diffusion (Case I diffusional release)."
+    elif 0.45 < n_value < 0.89:
+        return "Anomalous (non-Fickian) transport (combination of diffusion and swelling)."
+    elif 0.89 <= n_value <= 1.0:
+        return "Case II transport (zero-order, relaxation/swelling controlled)."
+    else:
+        return "Super Case II transport."
+
+if __name__ == "__main__":
+    user_data = get_user_release_data()
+    
+    print("\n--- Input Data Summary ---")
+    print(user_data)
+    print("\nEvaluating mathematical models (Zero-Order, First-Order, Higuchi, Korsmeyer-Peppas)...")
+    
+    kinetics_results = evaluate_kinetics(user_data)
+    
+    print("\n--- Kinetics Fitting Results ---")
+    pd.set_option('display.float_format', '{:.4f}'.format)
+    print(kinetics_results[['Model', 'R2', 'K', 'n']])
+    
+    kp_row = kinetics_results[kinetics_results['Model'] == 'Korsmeyer-Peppas']
+    
+    if not kp_row.empty and not pd.isna(kp_row.iloc[0]['n']):
+        n_val = kp_row.iloc[0]['n']
+        print(f"\n🔬 Mechanism Analysis (Korsmeyer-Peppas n = {n_val:.3f}):")
+        print(f"   -> {interpret_mechanism(n_val)}")
